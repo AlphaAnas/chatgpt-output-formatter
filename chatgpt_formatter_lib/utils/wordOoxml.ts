@@ -1,4 +1,5 @@
-import type { Block } from "./ir";
+import type { Block, Inline, TextRun } from "./ir";
+import { cleanRuns, runsToText } from "./ir";
 // import fs from "fs"; 
 
 
@@ -92,6 +93,48 @@ function paragraphText(p: Element): string {
   return text.trim();
 }
 
+/** True when a toggle property (<w:b/>, <w:i w:val="1"/>...) is on. */
+function isOn(el: Element | null): boolean {
+  if (!el) return false;
+  const val = attrVal(el);
+  return val === null || !/^(0|false|off|none)$/i.test(val);
+}
+
+function textRun(text: string, rPr: Element | null): TextRun {
+  const run: TextRun = { type: "text", text };
+  if (isOn(firstChildNS(rPr, "b"))) run.bold = true;
+  if (isOn(firstChildNS(rPr, "i"))) run.italic = true;
+  if (isOn(firstChildNS(rPr, "u"))) run.underline = true;
+  if (isOn(firstChildNS(rPr, "strike")) || isOn(firstChildNS(rPr, "dstrike"))) run.strike = true;
+  return run;
+}
+
+/**
+ * Reads a paragraph as styled runs. Runs can sit inside hyperlinks,
+ * tracked insertions or content controls, so containers are walked too.
+ */
+function paragraphRuns(p: Element): Inline[] {
+  const out: Inline[] = [];
+  const walk = (node: ChildNode) => {
+    if (node.nodeType !== 1) return;
+    const el = node as Element;
+    if (el.namespaceURI !== W_NS) return;
+    if (el.localName === "pPr" || el.localName === "del") return;
+    if (el.localName === "r") {
+      const rPr = firstChildNS(el, "rPr");
+      for (let i = 0; i < el.childNodes.length; i++) {
+        collectRunText(el.childNodes[i], (chunk) => {
+          out.push(chunk === "\n" ? { type: "break" } : textRun(chunk, rPr));
+        });
+      }
+      return;
+    }
+    for (let i = 0; i < el.childNodes.length; i++) walk(el.childNodes[i]);
+  };
+  for (let i = 0; i < p.childNodes.length; i++) walk(p.childNodes[i]);
+  return cleanRuns(out);
+}
+
 /**
  * 
  * this function checks the styleId to determine the heading level (1-6)
@@ -168,13 +211,19 @@ function buildNumberingInfo(doc: Document): NumberingInfo {
   return { numFmtByNumId };
 }
 
+function joinWithSpace(parts: Inline[][]): Inline[] {
+  const out: Inline[] = [];
+  parts.forEach((runs, i) => {
+    if (i > 0) out.push({ type: "text", text: " " });
+    out.push(...runs);
+  });
+  return cleanRuns(out);
+}
+
 function tableToBlock(tbl: Element): Block {
   const rows = descendantsNS(tbl, "tr").map((tr) =>
     descendantsNS(tr, "tc").map((tc) =>
-      descendantsNS(tc, "p")
-        .map(paragraphText)
-        .filter(Boolean)
-        .join(" ")
+      joinWithSpace(descendantsNS(tc, "p").map(paragraphRuns).filter((runs) => runs.length > 0))
     )
   );
 
@@ -202,13 +251,17 @@ export function ooxmlToBlocks(ooxml: string): Block[] {
   const numbering = buildNumberingInfo(doc);
   const blocks: Block[] = [];
 
-  let pendingListItems: string[] = [];
+  let pendingListItems: Inline[][] = [];
   let pendingListOrdered = true;
   let inSignatureSection = false;
 
   const flushList = () => {
     if (pendingListItems.length > 0) {
-      blocks.push({ type: "list", ordered: pendingListOrdered, items: pendingListItems });
+      blocks.push({
+        type: "list",
+        ordered: pendingListOrdered,
+        items: pendingListItems.map((runs) => ({ runs, children: [] })),
+      });
       pendingListItems = [];
     }
   };
@@ -223,19 +276,20 @@ export function ooxmlToBlocks(ooxml: string): Block[] {
       const pPr = firstChildNS(el, "pPr");
       const styleId = attrVal(firstChildNS(pPr, "pStyle"));
       const headingLevel = headingLevelFromStyle(styleId); 
-      const text = paragraphText(el);
+      const runs = paragraphRuns(el);
+      const text = runsToText(runs).trim();
 
       if (isSignatureText(text)) {
         flushList();
         inSignatureSection = true;
-        blocks.push({ type: "signature", text });
+        blocks.push({ type: "signature", runs });
         continue;
       }
 
       if (headingLevel) {
         flushList();
         inSignatureSection = false;
-        if (text) blocks.push({ type: "heading", level: headingLevel, text });
+        if (text) blocks.push({ type: "heading", level: headingLevel, runs });
         continue;
       }
 
@@ -250,7 +304,7 @@ export function ooxmlToBlocks(ooxml: string): Block[] {
           flushList();
         }
         pendingListOrdered = ordered;
-        pendingListItems.push(text);
+        pendingListItems.push(runs);
         continue;
       }
 
@@ -261,11 +315,11 @@ export function ooxmlToBlocks(ooxml: string): Block[] {
         // Everything following a signature/closing cue (name, address,
         // contact number, the signature line itself, etc.) stays part of
         // the same signature block until a heading/list/table ends it.
-        blocks.push({ type: "signature", text });
+        blocks.push({ type: "signature", runs });
       } else if (isSectionTitleParagraph(el, text)) {
-        blocks.push({ type: "subheading", text });
+        blocks.push({ type: "subheading", runs });
       } else {
-        blocks.push({ type: "paragraph", text });
+        blocks.push({ type: "paragraph", runs });
       }
     } else if (el.localName === "tbl") {
       flushList();
